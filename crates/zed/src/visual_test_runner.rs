@@ -60,6 +60,9 @@ const EMBEDDED_TEST_IMAGE: &[u8] = include_bytes!("../resources/app-icon.png");
 /// Images must match at least this percentage to pass
 const MATCH_THRESHOLD: f64 = 0.99;
 
+/// Tooltip show delay - must match TOOLTIP_SHOW_DELAY in gpui/src/elements/div.rs
+const TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(500);
+
 fn main() {
     // Set ZED_STATELESS early to prevent file system access to real config directories
     // This must be done before any code accesses zed_env_vars::ZED_STATELESS
@@ -374,6 +377,23 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         }
         Err(e) => {
             eprintln!("✗ agent_thread_with_image: FAILED - {}", e);
+            failed += 1;
+        }
+    }
+
+    // Run Test 4: Diff Review Button visual tests
+    println!("\n--- Test 4: diff_review_button (3 variants) ---");
+    match run_diff_review_visual_tests(app_state.clone(), &mut cx, update_baseline) {
+        Ok(TestResult::Passed) => {
+            println!("✓ diff_review_button: PASSED");
+            passed += 1;
+        }
+        Ok(TestResult::BaselineUpdated(_)) => {
+            println!("✓ diff_review_button: Baselines updated");
+            updated += 1;
+        }
+        Err(e) => {
+            eprintln!("✗ diff_review_button: FAILED - {}", e);
             failed += 1;
         }
     }
@@ -747,6 +767,397 @@ fn init_app_state(cx: &mut App) -> Arc<AppState> {
     })
 }
 
+fn run_diff_review_visual_tests(
+    app_state: Arc<AppState>,
+    cx: &mut VisualTestAppContext,
+    update_baseline: bool,
+) -> Result<TestResult> {
+    use git_ui::project_diff::ProjectDiff;
+
+    // Create a temporary directory with test files and a real git repo
+    // Canonicalize to resolve symlinks (on macOS, /var -> /private/var)
+    // Use keep() to prevent auto-cleanup - the directory persists until process exit
+    let temp_dir = tempfile::tempdir()?;
+    let temp_path = temp_dir.keep();
+    let canonical_temp = temp_path.canonicalize()?;
+    let project_path = canonical_temp.join("project");
+    std::fs::create_dir_all(&project_path)?;
+
+    // Initialize git repo
+    std::process::Command::new("git")
+        .args(["init"])
+        .current_dir(&project_path)
+        .output()?;
+
+    // Configure git user for commits
+    std::process::Command::new("git")
+        .args(["config", "user.email", "test@test.com"])
+        .current_dir(&project_path)
+        .output()?;
+    std::process::Command::new("git")
+        .args(["config", "user.name", "Test"])
+        .current_dir(&project_path)
+        .output()?;
+
+    // Create initial file and commit
+    let src_dir = project_path.join("src");
+    std::fs::create_dir_all(&src_dir)?;
+
+    let original_content = r#"// Original content
+import { ScrollArea } from 'components';
+import { ButtonAlt, Tooltip } from 'ui';
+import { Message, FileEdit } from 'types';
+import { AiPaneTabContext } from 'context';
+"#;
+    std::fs::write(src_dir.join("thread-view.tsx"), original_content)?;
+
+    std::process::Command::new("git")
+        .args(["add", "."])
+        .current_dir(&project_path)
+        .output()?;
+
+    std::process::Command::new("git")
+        .args(["commit", "-m", "Initial commit"])
+        .current_dir(&project_path)
+        .output()?;
+
+    // Modify the file to create a diff
+    let modified_content = r#"// Modified content with changes
+import { ScrollArea } from 'components';
+import { ButtonAlt, Tooltip } from 'ui';
+import { Message, FileEdit } from 'types';
+import { AiPaneTabContext } from 'context';
+"#;
+    std::fs::write(src_dir.join("thread-view.tsx"), modified_content)?;
+
+    // Create a new workspace window for this test
+    // Use a taller window to ensure all lines are visible including the button on the last row
+    let window_size = size(px(600.0), px(500.0));
+    let bounds = Bounds {
+        origin: point(px(0.0), px(0.0)),
+        size: window_size,
+    };
+
+    // Create project pointing to the git repo
+    let project = cx.update(|cx| {
+        project::Project::local(
+            app_state.client.clone(),
+            app_state.node_runtime.clone(),
+            app_state.user_store.clone(),
+            app_state.languages.clone(),
+            app_state.fs.clone(),
+            None,
+            false,
+            cx,
+        )
+    });
+
+    // Open workspace window
+    let workspace_window: WindowHandle<Workspace> = cx
+        .update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                |window, cx| {
+                    cx.new(|cx| {
+                        Workspace::new(None, project.clone(), app_state.clone(), window, cx)
+                    })
+                },
+            )
+        })
+        .context("Failed to open diff workspace window")?;
+
+    cx.run_until_parked();
+
+    // Add the git repo as a worktree
+    let add_worktree_task = workspace_window
+        .update(cx, |workspace, _window, cx| {
+            let project = workspace.project().clone();
+            project.update(cx, |project, cx| {
+                project.find_or_create_worktree(&project_path, true, cx)
+            })
+        })
+        .context("Failed to start adding worktree")?;
+
+    cx.background_executor.allow_parking();
+    let worktree_result = cx.background_executor.block_test(add_worktree_task);
+    cx.background_executor.forbid_parking();
+    worktree_result.context("Failed to add worktree")?;
+
+    cx.run_until_parked();
+
+    // Wait for git status to be detected - git operations are async and need time
+    // We need multiple cycles of advance_clock + run_until_parked to allow:
+    // 1. File system scanning to complete
+    // 2. Git repository detection
+    // 3. Git status computation
+    // 4. Event propagation through the system
+    for _ in 0..10 {
+        cx.advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+    }
+
+    // Enable the diff-review feature flag
+    cx.update(|cx| {
+        cx.update_flags(true, vec!["diff-review".to_string()]);
+    });
+
+    cx.run_until_parked();
+
+    // Open the ProjectDiff view
+    workspace_window
+        .update(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at(workspace, None, window, cx);
+        })
+        .ok();
+
+    cx.run_until_parked();
+
+    // Wait for diff view to load and detect changes - multiple cycles needed
+    // for the BranchDiff to process status updates and populate the multibuffer
+    for _ in 0..10 {
+        cx.advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+    }
+
+    // Refresh window
+    cx.update_window(workspace_window.into(), |_, window, _cx| {
+        window.refresh();
+    })?;
+
+    cx.run_until_parked();
+
+    // Test 1: Diff with flag enabled
+    let test1_result = run_visual_test(
+        "diff_review_button_enabled",
+        workspace_window.into(),
+        cx,
+        update_baseline,
+    )?;
+
+    // Test 1b: Tooltip visible when hovering over the button
+    // The button is positioned in the gutter at the last row of the diff
+    let button_position = point(px(27.0), px(232.0));
+
+    // Simulate mouse move to hover over the button
+    cx.update_window(workspace_window.into(), |_, window, cx| {
+        window.simulate_mouse_move(button_position, cx);
+    })?;
+
+    cx.run_until_parked();
+
+    // Advance clock past the tooltip delay (500ms) to trigger the tooltip
+    cx.advance_clock(TOOLTIP_SHOW_DELAY + Duration::from_millis(100));
+
+    // Refresh to render the tooltip
+    cx.update_window(workspace_window.into(), |_, window, _cx| {
+        window.refresh();
+    })?;
+
+    cx.run_until_parked();
+
+    // Capture the tooltip screenshot
+    let test1b_result = run_visual_test(
+        "diff_review_button_tooltip",
+        workspace_window.into(),
+        cx,
+        update_baseline,
+    )?;
+
+    // Test 2: Diff view with feature flag disabled
+    // First, close the current ProjectDiff item so we can reopen with new flag state
+    let close_task = workspace_window
+        .update(cx, |workspace, window, cx| {
+            if let Some(item) = workspace.active_item(cx) {
+                let item_id = item.item_id();
+                let pane = workspace.active_pane().clone();
+                Some(pane.update(cx, |pane, cx| {
+                    pane.close_item_by_id(item_id, workspace::SaveIntent::Skip, window, cx)
+                }))
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten();
+
+    if let Some(task) = close_task {
+        cx.background_executor.allow_parking();
+        let _ = cx.background_executor.block_test(task);
+        cx.background_executor.forbid_parking();
+    }
+
+    cx.run_until_parked();
+
+    // Disable all feature flags
+    cx.update(|cx| {
+        cx.update_flags(false, vec![]);
+    });
+
+    cx.run_until_parked();
+
+    // Reopen ProjectDiff view with flag disabled
+    workspace_window
+        .update(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at(workspace, None, window, cx);
+        })
+        .ok();
+
+    cx.run_until_parked();
+
+    // Wait for diff view to load - multiple cycles for status detection
+    for _ in 0..5 {
+        cx.advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+    }
+
+    cx.update_window(workspace_window.into(), |_, window, _cx| {
+        window.refresh();
+    })?;
+
+    cx.run_until_parked();
+
+    let test2_result = run_visual_test(
+        "diff_review_button_disabled",
+        workspace_window.into(),
+        cx,
+        update_baseline,
+    )?;
+
+    // Test 3: Regular editor with flag enabled (should NOT show button)
+    cx.update(|cx| {
+        cx.update_flags(true, vec!["diff-review".to_string()]);
+    });
+
+    // Create a new window with just a regular editor
+    let regular_window: WindowHandle<Workspace> = cx
+        .update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                |window, cx| {
+                    cx.new(|cx| {
+                        Workspace::new(None, project.clone(), app_state.clone(), window, cx)
+                    })
+                },
+            )
+        })
+        .context("Failed to open regular editor window")?;
+
+    cx.run_until_parked();
+
+    // Wait for worktree to be available in the new window
+    for _ in 0..5 {
+        cx.advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+    }
+
+    // Open a regular file (not a diff view)
+    let open_file_task = cx
+        .update_window(regular_window.into(), |_, _window, cx| {
+            regular_window
+                .update(cx, |workspace, window, cx| {
+                    let worktree = workspace.project().read(cx).worktrees(cx).next();
+                    if let Some(worktree) = worktree {
+                        let worktree_id = worktree.read(cx).id();
+                        let rel_path: std::sync::Arc<util::rel_path::RelPath> =
+                            util::rel_path::rel_path("src/thread-view.tsx").into();
+                        let project_path: project::ProjectPath = (worktree_id, rel_path).into();
+                        Some(workspace.open_path(project_path, None, true, window, cx))
+                    } else {
+                        None
+                    }
+                })
+                .ok()
+                .flatten()
+        })
+        .ok()
+        .flatten();
+
+    if let Some(task) = open_file_task {
+        cx.background_executor.allow_parking();
+        let _ = cx.background_executor.block_test(task);
+        cx.background_executor.forbid_parking();
+    }
+
+    cx.run_until_parked();
+
+    // Wait for file to load in the editor
+    for _ in 0..5 {
+        cx.advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+    }
+
+    cx.update_window(regular_window.into(), |_, window, _cx| {
+        window.refresh();
+    })?;
+
+    cx.run_until_parked();
+
+    let test3_result = run_visual_test(
+        "diff_review_button_regular_editor",
+        regular_window.into(),
+        cx,
+        update_baseline,
+    )?;
+
+    // Remove the worktree from the project to stop background scanning tasks
+    // This prevents "root path could not be canonicalized" errors when we clean up
+    workspace_window
+        .update(cx, |workspace, _window, cx| {
+            let project = workspace.project().clone();
+            project.update(cx, |project, cx| {
+                // Get all worktree IDs and remove them
+                let worktree_ids: Vec<_> =
+                    project.worktrees(cx).map(|wt| wt.read(cx).id()).collect();
+                for id in worktree_ids {
+                    project.remove_worktree(id, cx);
+                }
+            });
+        })
+        .ok();
+
+    cx.run_until_parked();
+
+    // Close all windows
+    let _ = cx.update_window(workspace_window.into(), |_, window, _cx| {
+        window.remove_window();
+    });
+    let _ = cx.update_window(regular_window.into(), |_, window, _cx| {
+        window.remove_window();
+    });
+
+    // Run until all cleanup tasks complete
+    cx.run_until_parked();
+
+    // Give background tasks time to finish, including scrollbar hide timers (1 second)
+    for _ in 0..15 {
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+
+    // Note: We don't delete temp_path here because background worktree tasks may still
+    // be running. The directory will be cleaned up when the process exits.
+
+    // Return combined result
+    match (&test1_result, &test1b_result, &test2_result, &test3_result) {
+        (TestResult::Passed, TestResult::Passed, TestResult::Passed, TestResult::Passed) => {
+            Ok(TestResult::Passed)
+        }
+        (TestResult::BaselineUpdated(p), _, _, _)
+        | (_, TestResult::BaselineUpdated(p), _, _)
+        | (_, _, TestResult::BaselineUpdated(p), _)
+        | (_, _, _, TestResult::BaselineUpdated(p)) => Ok(TestResult::BaselineUpdated(p.clone())),
+    }
+}
 
 /// A stub AgentServer for visual testing that returns a pre-programmed connection.
 #[derive(Clone)]
