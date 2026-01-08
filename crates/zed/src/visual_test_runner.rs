@@ -77,13 +77,6 @@ fn main() {
 
     let update_baseline = std::env::var("UPDATE_BASELINE").is_ok();
 
-    if update_baseline {
-        println!("=== Visual Test Runner (UPDATE MODE) ===\n");
-        println!("Baseline images will be updated.\n");
-    } else {
-        println!("=== Visual Test Runner ===\n");
-    }
-
     // Create a temporary directory for test files
     // Canonicalize the path to resolve symlinks (on macOS, /var -> /private/var)
     // which prevents "path does not exist" errors during worktree scanning
@@ -1338,7 +1331,7 @@ fn run_agent_thread_view_test(
     let window_size = size(px(500.0), px(900.0));
     let bounds = Bounds {
         origin: point(px(0.0), px(0.0)),
-        size: window_size,
+        size: agent_panel_window_size(),
     };
 
     let workspace_window: WindowHandle<Workspace> = cx
